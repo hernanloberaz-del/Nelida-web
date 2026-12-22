@@ -32,9 +32,12 @@ export default async function handler(req, res) {
 
         // SEGURIDAD 2: el servidor cuenta los mensajes y decide si es PRO (no el navegador)
         const refFicha = db.collection('usuarios').doc(usuario.uid);
+        let memoriaUsuario = [];
         const estadoAntes = await db.runTransaction(async (t) => {
             const ficha = await t.get(refFicha);
-            const estado = calcularEstado(ficha.exists ? ficha.data() : {});
+            const datosFicha = ficha.exists ? ficha.data() : {};
+            memoriaUsuario = Array.isArray(datosFicha.memoria) ? datosFicha.memoria : [];
+            const estado = calcularEstado(datosFicha);
             if (estado.esPro || estado.usados < MENSAJES_GRATIS) {
                 const nuevosUsados = estado.usados + 1;
                 const cambios = { mensajesUsados: FieldValue.increment(1) };
@@ -107,6 +110,16 @@ export default async function handler(req, res) {
             ESTÁS EN MODO CERRADORA DE VENTAS. Breve (3 líneas). Prohibido listas. Dile que su estrategia completa y guías (PDF/Excel) ya están listas para ser generadas y debe activar su suscripción. Etiqueta final: [VENTA].${reglaInterconexion}`;
         }
 
+        // MEMORIA: lo que Nélida ya sabe de este usuario (de conversaciones anteriores)
+        if (memoriaUsuario.length > 0) {
+            textoInstruccion += `\n\nMEMORIA DEL USUARIO (datos que te contó en conversaciones anteriores; usalos con naturalidad cuando sirvan, sin decir que los tenés anotados):\n- ${memoriaUsuario.join('\n- ')}`;
+        }
+        textoInstruccion += `\n\nREGLA DE MEMORIA: Si en su último mensaje el usuario te cuenta un dato propio, útil y duradero (su nombre, a qué se dedica, su vehículo, sus objetivos, sus gustos, su situación de trabajo), al FINAL de tu respuesta agregá una línea con el formato [RECORDAR: dato breve en tercera persona], por ejemplo [RECORDAR: se llama Juan y tiene una Hilux 2015]. Máximo 2 por respuesta. NO anotes datos de salud, enfermedades, sexualidad, religión, política, números de documentos, tarjetas, cuentas o contraseñas, ni nada que ya figure en la MEMORIA. Si no hay nada nuevo para recordar, no agregues la línea.`;
+
+        if (estadoAntes.esPro) {
+            textoInstruccion += `\n\nBÚSQUEDA EN INTERNET: Tenés acceso a Google Search. Usalo cuando el usuario pregunte por algo actual o que cambia (precios, noticias, clima, horarios, leyes vigentes, cotizaciones). Respondé con la información encontrada, en tus palabras.`;
+        }
+
         let contentsParaEnviar = [...contents];
         if (archivoBase64 && archivoMime && contentsParaEnviar.length > 0) {
             let ultimoMensaje = contentsParaEnviar[contentsParaEnviar.length - 1];
@@ -120,6 +133,10 @@ export default async function handler(req, res) {
             contents: contentsParaEnviar, 
             generationConfig: { temperature: 0.7, topP: 0.8, topK: 40, maxOutputTokens: 8192 }
         };
+        // BÚSQUEDA EN INTERNET (Google Search de Gemini): solo para usuarios PRO
+        if (estadoAntes.esPro) {
+            bodyPayload.tools = [{ google_search: {} }];
+        }
 
         // URL ACTUALIZADA A LA VERSIÓN 2.5 FLASH
         const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${API_KEY}`, {
@@ -136,6 +153,29 @@ export default async function handler(req, res) {
             if (!estadoAntes.esPro) devolver.mensajesRestantes = mensajesRestantes + 1;
             await refFicha.set(devolver, { merge: true });
             return res.status(502).json({ error: 'Nélida no pudo responder. Probá de nuevo.' });
+        }
+
+        // Juntamos todo el texto en una sola parte (la página lee solo la primera)
+        // y sacamos las líneas [RECORDAR: ...] para guardarlas en la ficha del usuario.
+        try {
+            const candidato = data.candidates[0];
+            const partes = (candidato.content && candidato.content.parts) || [];
+            let texto = partes.map(p => p.text || '').join('');
+            const nuevos = [];
+            texto = texto.replace(/\[RECORDAR:\s*([^\]]{1,200})\]/gi, (_, dato) => {
+                const limpio = dato.trim();
+                if (limpio && nuevos.length < 2) nuevos.push(limpio);
+                return '';
+            }).trim();
+            candidato.content = { ...(candidato.content || {}), parts: [{ text: texto }] };
+
+            if (nuevos.length > 0) {
+                const yaEsta = new Set(memoriaUsuario.map(m => m.toLowerCase()));
+                const memoria = memoriaUsuario.concat(nuevos.filter(n => !yaEsta.has(n.toLowerCase()))).slice(-40);
+                await refFicha.set({ memoria }, { merge: true });
+            }
+        } catch (e) {
+            console.error('No se pudo procesar la memoria:', e);
         }
 
         data.nelida = estadoNuevo;
